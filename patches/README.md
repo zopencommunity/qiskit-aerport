@@ -48,3 +48,15 @@ Applied to the qiskit-aer 0.18.4 source for a native z/OS C++ build:
   interpreter — the same rule the pyo3 ports follow.
 - The wheel is assembled locally (`cp312-cp312-os390_...`): the
   pybind11 module plus the pure-Python `qiskit_aer` package.
+
+## Known limitations
+
+- **Serial execution** (no OpenMP in the z/OS clang): correct results,
+  single-threaded performance.
+- **Quantum (depolarizing/Kraus) noise errors return empty results** in
+  the serial build; readout errors work correctly. The Kraus/superop
+  sampling path appears to depend on a code path broken by the
+  thread_local removal or the missing OpenMP pragmas — needs
+  investigation with an upstream-complete TLS/OpenMP story.
+- The `statevector` method (default) and `density_matrix` simulator
+  cores compile and produce correct ideal-circuit results.
