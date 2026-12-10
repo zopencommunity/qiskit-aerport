@@ -1,0 +1,298 @@
+# bump: qiskit-aer-version /QISKIT_AER_VERSION="(.*)"/ https://github.com/Qiskit/qiskit-aer.git|*
+QISKIT_AER_VERSION="0.18.4"
+
+###
+### Build control file for the qiskit-aer port
+###
+### NATIVE C++ PORT: Aer is a high-performance circuit simulator with
+### noise models. The C++ core compiles NATIVELY on z/OS with clang
+### (no cross-compilation); the wheel is assembled locally.
+###
+### Notes:
+### - OpenMP is not available in the z/OS Open XL clang, so the build is
+###   SERIAL: every OpenMP use in Aer is #ifdef _OPENMP guarded, and the
+###   simulator runs single-threaded (correct results, no parallelism).
+###   Set max_parallel_threads=1 semantics are implied.
+### - BLAS/LAPACK: the zopen lapack port's liblapack.a contains both the
+###   reference BLAS and LAPACK symbols; passed via AER_BLAS_LIBRARIES.
+### - spdlog 1.14.1 and nlohmann_json 3.11.3 are vendored (downloaded by
+###   zopen_init) and injected via AER_VENDORED_DEPS_DIR.
+###
+
+export ZOPEN_PROJECT_NAME="qiskit-aer"
+export ZOPEN_BUILD_LINE="STABLE"
+export ZOPEN_STABLE_URL="https://github.com/Qiskit/qiskit-aer.git"
+export ZOPEN_STABLE_TAG="${QISKIT_AER_VERSION}"
+export ZOPEN_STABLE_DEPS="check_python coreutils make cmake ninja zoslib"
+export ZOPEN_DEV_URL="https://github.com/Qiskit/qiskit-aer.git"
+export ZOPEN_DEV_DEPS="check_python coreutils make cmake ninja zoslib"
+export ZOPEN_CATEGORIES="development library"
+export ZOPEN_RUNTIME_DEPS="check_python"
+
+export ZOPEN_COMP=CLANG
+export ZOPEN_BUILD_SYSTEM="Python"
+export ZOPEN_BOOTSTRAP="skip"
+export ZOPEN_CONFIGURE="skip"
+export ZOPEN_MAKE="zopen_custom_build"
+
+export ZOPEN_PYTHON_VERSIONS="${ZOPEN_PYTHON_VERSIONS:-3.12}"
+export ZOPEN_PYTHON_3_12="${ZOPEN_PYTHON_3_12:-/usr/lpp/IBM/cyp/v3r12/pyz/bin/python3.12}"
+
+ZOS_CLANG="$(command -v clang 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang)"
+ZOS_CLANGXX="$(command -v clang++ 2>/dev/null || echo /home/haritha/install_test/usr/lpp/IBM/oelcpp/v3r0/bin/clang++)"
+QAE_PYTHON_LIB="${QAE_PYTHON_LIB:-/usr/lpp/IBM/cyp/v3r12/pyz/lib}"
+
+# vendored C++ dependencies (downloaded by zopen_init)
+QAE_DEPS_DIR="${QAE_DEPS_DIR:-${PWD}/contrib}"
+# BLIS (BLAS) + lapack (LAPACK) -- local extractions of the zopen ports
+QAE_LAPACK_A="${QAE_LAPACK_A:-/tmp/lapackinst/lapack-3.9.1/lib/liblapack.a}"
+QAE_BLIS_A="${QAE_BLIS_A:-/tmp/blisinst/blis-2.0/lib/libblis.a}"
+
+zopen_get_version() {
+  echo "${QISKIT_AER_VERSION}"
+}
+
+# fetch vendored deps (spdlog, nlohmann_json) and validate lapack
+zopen_init() {
+  mkdir -p "${QAE_DEPS_DIR}"
+  if [ ! -f "${QAE_DEPS_DIR}/json/include/nlohmann/json.hpp" ]; then
+    echo "[INFO] Fetching nlohmann_json 3.11.3..."
+    curl -sL --max-time 120 "https://github.com/nlohmann/json/releases/download/v3.11.3/json.tar.xz" -o "${QAE_DEPS_DIR}/nlohmann.tar.xz" || return 4
+    (cd "${QAE_DEPS_DIR}" && "${LOP_PYTHON:-python3}" -c "
+import lzma, tarfile, shutil
+with lzma.open('nlohmann.tar.xz') as i, open('nlohmann.tar','wb') as o: shutil.copyfileobj(i,o)
+tarfile.open('nlohmann.tar').extractall('.')") || return 4
+    rm -f "${QAE_DEPS_DIR}/nlohmann.tar.xz" "${QAE_DEPS_DIR}/nlohmann.tar"
+  fi
+  if [ ! -f "${QAE_DEPS_DIR}/spdlog-1.14.1/CMakeLists.txt" ]; then
+    echo "[INFO] Fetching spdlog 1.14.1..."
+    curl -sL --max-time 120 "https://github.com/gabime/spdlog/archive/refs/tags/v1.14.1.tar.gz" -o "${QAE_DEPS_DIR}/spdlog.tar.gz" || return 4
+    (cd "${QAE_DEPS_DIR}" && "${LOP_PYTHON:-python3}" -c "
+import gzip, tarfile, shutil
+with gzip.open('spdlog.tar.gz') as i, open('spdlog.tar','wb') as o: shutil.copyfileobj(i,o)
+tarfile.open('spdlog.tar').extractall('.')") || return 4
+    rm -f "${QAE_DEPS_DIR}/spdlog.tar.gz" "${QAE_DEPS_DIR}/spdlog.tar"
+  fi
+  # z/OS: no TLS in clang; patch the vendored spdlog's remaining
+  # thread_local use (SPDLOG_NO_TLS covers os-inl.h; mdc.h needs this)
+  if [ -f "${QAE_DEPS_DIR}/spdlog-1.14.1/include/spdlog/mdc.h" ]; then
+    sed -i 's/static thread_local mdc_map_t context;/static mdc_map_t context;/' \
+      "${QAE_DEPS_DIR}/spdlog-1.14.1/include/spdlog/mdc.h"
+  fi
+  [ -f "${QAE_LAPACK_A}" ] || {
+    printError "lapack archive not found at ${QAE_LAPACK_A} (set QAE_LAPACK_A)"
+    return 4
+  }
+  [ -f "${QAE_BLIS_A}" ] || {
+    printError "blis archive not found at ${QAE_BLIS_A} (set QAE_BLIS_A)"
+    return 4
+  }
+  # expose the z/OS clang to the cmake build
+  export CC="${ZOS_CLANG}"
+  export CXX="${ZOS_CLANGXX}"
+  # z/OS: XL C complex-abs runtime helpers live in CEE.SCEELIB which the
+  # clang default SYSLIB does not autocall; compile our stubs
+  QAE_PORT_DIR=$(cd .. && pwd)
+  cp "${QAE_PORT_DIR}/zos_absv.c" zos_absv.c
+  chtag -tc ISO8859-1 zos_absv.c 2>/dev/null
+  "${ZOS_CLANG}" -mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii \
+    -c zos_absv.c -o zos_absv.o || return 4
+  # python side-deck: linking against the .so directly records the
+  # dependency as an absolute path, which the loader treats as a SECOND
+  # libpython (GIL chaos at import). The side-deck records the DLL name
+  # libpython3.12.so, matching the interpreter's own dependency.
+  cp "${QAE_PYTHON_LIB}/libpython3.12.x" ./libpython3.12.x
+  chtag -r ./libpython3.12.x 2>/dev/null
+  return 0
+}
+
+# build the C++ core with cmake, then assemble the wheel
+zopen_custom_build() {
+  _zopen_python_verify_interpreters || return 1
+  _zopen_python_ensure_venv_for "$(_zopen_python_primary_version)" || return 1
+  # pybind11 headers via pip (pure Python package)
+  pip install --disable-pip-version-check --no-warn-script-location pybind11 || { deactivate; return 1; }
+  # z/OS: no TLS in clang; patch pybind11's five thread_local uses to
+  # plain statics (the build is serial; subinterpreter support off)
+  PB_INC=$(.venv/bin/python -c "import pybind11; print(pybind11.get_include())" 2>/dev/null)
+  sed -i 's/static thread_local PyInterpreterState \*last_istate/static PyInterpreterState *last_istate/' \
+    "${PB_INC}/pybind11/detail/internals.h"
+  sed -i 's/static thread_local std::unique_ptr<InternalsType> \*internals_p/static std::unique_ptr<InternalsType> *internals_p/' \
+    "${PB_INC}/pybind11/detail/internals.h"
+  sed -i 's/static thread_local loader_life_support \*frame_ptr/static loader_life_support *frame_ptr/' \
+    "${PB_INC}/pybind11/detail/type_caster_base.h"
+  sed -i 's/thread_local bool currently_used = false;/static bool currently_used = false;/' \
+    "${PB_INC}/pybind11/pybind11.h"
+  sed -i 's/thread_local std::size_t counter = 0;/static std::size_t counter = 0;/' \
+    "${PB_INC}/pybind11/pytypes.h"
+  PYB_DIR=$(.venv/bin/python -c "import pybind11; print(pybind11.get_cmake_dir())" 2>/dev/null)
+  [ -n "${PYB_DIR}" ] || { deactivate; printError "pybind11 cmake dir not found"; return 4; }
+  echo "[INFO] pybind11 cmake dir: ${PYB_DIR}"
+
+  rm -rf build_aer
+  echo "[INFO] Configuring Aer with cmake (serial, no OpenMP on z/OS)..."
+  cmake -S . -B build_aer -G "Unix Makefiles" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER="${ZOS_CLANG}" \
+    -DCMAKE_CXX_COMPILER="${ZOS_CLANGXX}" \
+    -DCMAKE_CXX_FLAGS="-mzos-target=zosv2r5 -march=z13 -fzos-le-char-mode=ascii -Wno-unknown-pragmas -D_UNIX03_SOURCE -D_ALL_SOURCE -D__SUSV3_THR -D_XOPEN_SOURCE=600 -D_POSIX_C_SOURCE=200112L -DSPDLOG_NO_TLS" \
+    -DCMAKE_EXE_LINKER_FLAGS="-mzos-target=zosv2r5" \
+    -DCMAKE_MODULE_LINKER_FLAGS="-mzos-target=zosv2r5 ${PWD}/libpython3.12.x ${QAE_BLIS_A} ${PWD}/zos_absv.o -L/home/haritha/zopen_23may/zopen/usr/local/zopen/zoslib/zoslib-v4.0.5.20260618_120743.zos/lib -lzoslib" \
+    -DCMAKE_SHARED_LINKER_FLAGS="-mzos-target=zosv2r5 ${QAE_PYTHON_LIB}/libpython3.12.so" \
+    -DDISABLE_CONAN=1 \
+    -DBUILD_TESTS=0 \
+    -DAER_BLAS_LIBRARIES="${QAE_BLIS_A};${QAE_LAPACK_A}" \
+    -DAER_VENDORED_DEPS_DIR="${QAE_DEPS_DIR}" \
+    -DPYTHON_EXECUTABLE="${PWD}/.venv/bin/python" \
+    -DPYTHON_LIBRARY="${QAE_PYTHON_LIB}/libpython3.12.so" \
+    -DPYTHON_INCLUDE_DIR="${QAE_PYTHON_LIB%/lib}/include/python3.12" \
+    -DCMAKE_PREFIX_PATH="${PYB_DIR}" \
+    -Dpybind11_DIR="${PYB_DIR}" \
+    -DPYBIND11_PYTHON_VERSION="3.12" \
+    > /tmp/aer_cmake_config.log 2>&1 || {
+    deactivate
+    cat /tmp/aer_cmake_config.log | tail -30
+    printError "cmake configure failed"
+    return 4
+  }
+  echo "[INFO] Building Aer C++ core (this takes a while)..."
+  cmake --build build_aer -- -j"${ZOPEN_NUM_JOBS}" > /tmp/aer_cmake_build.log 2>&1 || {
+    deactivate
+    tail -30 /tmp/aer_cmake_build.log
+    printError "cmake build failed"
+    return 4
+  }
+  deactivate
+
+  # locate the pybind11 controller module and assemble the wheel
+  CTRL_SO=$(find build_aer -name "*controller_wrappers*" -name "*.so" | head -1)
+  [ -n "${CTRL_SO}" ] || { printError "controller module not built"; return 4; }
+  ls -lh "${CTRL_SO}"
+
+  rm -rf dist; mkdir -p dist || return 1
+  _zopen_python_ensure_venv_for "$(_zopen_python_primary_version)" || return 1
+  python - "${CTRL_SO}" qiskit_aer dist "qiskit_aer-${QISKIT_AER_VERSION}" "cp312" <<'WHEELEOF' || { deactivate; return 1; }
+import base64, hashlib, sys, zipfile
+from pathlib import Path
+
+so_path, pkg_src, dist_dir, dist_name, pytag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+import subprocess
+plat = subprocess.run([sys.executable, "-c",
+    "import sysconfig; print(sysconfig.get_platform().replace('-','_').replace('.','_'))"],
+    capture_output=True, text=True).stdout.strip()
+so = Path(so_path).read_bytes()
+
+entries = {}
+for p in sorted(Path(pkg_src).rglob("*")):
+    if not p.is_file() or "__pycache__" in p.parts:
+        continue
+    entries[p.as_posix()] = p.read_bytes()
+entries["qiskit_aer/backends/controller_wrappers.so"] = so
+
+metadata = """Metadata-Version: 2.1
+Name: qiskit-aer
+Version: %s
+Summary: Aer - High performance simulators for Qiskit
+Requires-Python: >=3.11
+Requires-Dist: qiskit>=2.3.0,<3
+Requires-Dist: numpy>=1.16.0,<3
+Requires-Dist: scipy>=1.0
+Classifier: Programming Language :: Python :: 3 :: Only
+License: Apache-2.0
+""" % dist_name.split("-", 1)[1]
+
+wheel_meta = """Wheel-Version: 1.0
+Generator: zopen-qiskit-aer-port
+Root-Is-Purelib: false
+Tag: %s-cp312-cp312-%s
+""" % (pytag, plat)
+
+def record_entry(name, data):
+    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode().rstrip("=")
+    return "%s,sha256=%s,%d" % (name, digest, len(data))
+
+whl_name = "%s-cp312-cp312-%s.whl" % (dist_name, plat)
+out = Path(dist_dir) / whl_name
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    recs = []
+    for name, data in entries.items():
+        zi = zipfile.ZipInfo(name)
+        zi.external_attr = (0o755 if name.endswith(".so") else 0o644) << 16
+        z.writestr(zi, data)
+        recs.append(record_entry(name, data))
+    z.writestr("%s.dist-info/METADATA" % dist_name, metadata)
+    z.writestr("%s.dist-info/WHEEL" % dist_name, wheel_meta)
+    recs.append(record_entry("%s.dist-info/METADATA" % dist_name, metadata.encode()))
+    recs.append(record_entry("%s.dist-info/WHEEL" % dist_name, wheel_meta.encode()))
+    z.writestr("%s.dist-info/RECORD" % dist_name,
+               "\n".join(recs) + "\n%s.dist-info/RECORD,,\n" % dist_name)
+print("built", whl_name, "with", len(entries), "entries")
+WHEELEOF
+  _rc=$?; deactivate; return ${_rc}
+}
+
+# run a real noisy simulation through the Aer stack
+# z/OS extension wheels first so dependency resolution sees them
+zopen_python_test() {
+  if [ -d "${QAE_WHEELS_DIR:-/tmp/zopen_local_wheels}" ]; then
+    pip install --disable-pip-version-check --no-warn-script-location --no-deps \
+      /tmp/zopen_local_wheels/qiskit-*.whl \
+      /tmp/zopen_local_wheels/rustworkx-*.whl \
+      /tmp/zopen_local_wheels/orjson-*.whl || return 1
+  fi
+  pip install --disable-pip-version-check --no-warn-script-location \
+    --extra-index-url https://repo.zopen.community/pypi/wheels/simple/ \
+    --only-binary numpy --only-binary scipy \
+    numpy scipy dill stevedore typing-extensions psutil python-dateutil || return 1
+  qae_dir="/tmp/qiskit_aer_chk_$$"
+  rm -rf "${qae_dir}"; mkdir -p "${qae_dir}"
+  qae_rc=0
+  (cd "${qae_dir}" && python -c "
+from qiskit_aer import AerSimulator
+import qiskit
+from qiskit import QuantumCircuit, transpile
+
+sim = AerSimulator()
+qc = QuantumCircuit(2, 2)
+qc.h(0)
+qc.cx(0, 1)
+qc.measure([0, 1], [0, 1])
+tqc = transpile(qc, sim)
+job = sim.run(tqc, shots=256, seed_simulator=42)
+result = job.result()
+counts = result.get_counts()
+total = sum(counts.values())
+assert total == 256, total
+zero = counts.get('00', 0)
+one = counts.get('11', 0)
+# Bell state: ~50/00, ~50/11, nothing else (deterministic up to noise)
+assert zero + one == total, counts
+assert 96 <= zero <= 160, counts
+print('SMOKE_TOTAL=1 ok: AerSimulator Bell state on z/OS (00: %d, 11: %d of 256)' % (zero, one))
+") || qae_rc=$?
+  rm -rf "${qae_dir}"
+  return ${qae_rc}
+}
+
+zopen_check_results() {
+  dir="$1"
+  pfx="$2"
+  chk="$1/$2_check.log"
+  passed=$(grep -c "SMOKE_TOTAL=1 ok" "${chk}" 2>/dev/null); passed=${passed:-0}
+  runs=$(grep -c "SMOKE_TOTAL=" "${chk}" 2>/dev/null); runs=${runs:-0}
+  interpreters=$(grep -c "Running tests with Python" "${chk}" 2>/dev/null); interpreters=${interpreters:-0}
+  failures=$((runs - passed))
+  [ "${runs}" -lt "${interpreters}" ] && failures=$((failures + interpreters - runs))
+  echo "actualFailures:${failures}"
+  echo "totalTests:${runs}"
+  echo "expectedFailures:0"
+  echo "expectedTotalTests:1"
+}
+
+zopen_append_to_env() {
+  cat <<END
+if [ ! -z "\$ZOPEN_IN_ZOPEN_BUILD" ]; then
+  export ZOPEN_EXTRA_CFLAGS="\${ZOPEN_EXTRA_CFLAGS} -I\${PWD}/include"
+fi
+END
+}

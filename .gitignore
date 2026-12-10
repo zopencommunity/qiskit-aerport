@@ -1,0 +1,11 @@
+log/
+log.DEV/
+log.STABLE/
+build/
+install/
+.pip-cache/
+.zoslib_hooks/
+qiskit_aer/
+dist/
+build_aer/
+contrib/
